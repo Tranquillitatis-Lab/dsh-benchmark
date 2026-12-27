@@ -15,8 +15,9 @@ use app_rpc_schema::{
     BenchmarkTaskRerunReq, CheckState, DatabaseInfo, DatabaseInfoReq,
     OpenDatabaseDirectoryReq, PluginBuildInstallReq, PluginBuildInstallRes, PluginDiagnostics,
     PluginDiagnosticsReq, PluginStatus, ProfilePluginStatus, SettingsGetReq,
-    SettingsSetReq, SystemCheck, SystemStatus, SystemStatusReq, TestPreset, TestPresetDeleteReq,
-    TestPresetInput, TestPresetListReq, TestPresetUpsertReq,
+    SettingsSetReq, SwebenchDiagnostics, SwebenchDiagnosticsReq, SwebenchQuickSetupReq,
+    SwebenchQuickSetupRes, SystemCheck, SystemStatus, SystemStatusReq, TestPreset,
+    TestPresetDeleteReq, TestPresetInput, TestPresetListReq, TestPresetUpsertReq,
 };
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -1825,12 +1826,487 @@ pub fn system_status(_host: &impl Host, _request: SystemStatusReq) -> Result<Sys
     }
     checks.push(probe("pwsh", "PowerShell 7", "pwsh", &["--version"]));
     checks.push(probe("bash", "Bash", "bash", &["--version"]));
+    checks.push(probe_container_runtime());
 
     Ok(SystemStatus {
         platform: std::env::consts::OS.to_string(),
         arch: std::env::consts::ARCH.to_string(),
         os_version: os_version(),
         checks,
+    })
+}
+
+fn swebench_venv_python_path(repo_root: &Path) -> PathBuf {
+    let venv = repo_root.join("target").join("swebench-venv");
+    #[cfg(windows)]
+    {
+        venv.join("Scripts").join("python.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        venv.join("bin").join("python")
+    }
+}
+
+fn swebench_sample_dataset_path(repo_root: &Path) -> PathBuf {
+    repo_root
+        .join("target")
+        .join("experiments")
+        .join("data")
+        .join("swebench-lite-first4.jsonl")
+}
+
+#[cfg(windows)]
+fn has_docker_engine_pipe() -> bool {
+    Path::new(r"\\.\pipe\docker_engine").exists()
+}
+
+#[cfg(not(windows))]
+fn has_docker_engine_pipe() -> bool {
+    false
+}
+
+fn run_hidden_command(program: &Path, args: &[&str]) -> std::io::Result<std::process::Output> {
+    let mut command = std::process::Command::new(program);
+    command.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.output()
+}
+
+fn find_podman_binary() -> Option<PathBuf> {
+    if let Ok(output) = run_hidden_command(Path::new("podman"), &["--version"]) {
+        if output.status.success() {
+            return Some(PathBuf::from("podman"));
+        }
+    }
+    #[cfg(windows)]
+    {
+        let mut candidates = Vec::new();
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local)
+                    .join("Programs")
+                    .join("Podman")
+                    .join("podman.exe"),
+            );
+        }
+        candidates.push(PathBuf::from(r"C:\Program Files\RedHat\Podman\podman.exe"));
+        for candidate in candidates {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
+}
+
+fn first_version_line(output: &std::process::Output) -> Option<String> {
+    let stdout = decode_command_output(&output.stdout);
+    let stderr = decode_command_output(&output.stderr);
+    stdout
+        .lines()
+        .chain(stderr.lines())
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .map(str::to_string)
+}
+
+/// Probe Docker or Podman availability and daemon readiness for SWE-Bench grading.
+pub fn probe_container_runtime() -> SystemCheck {
+    // 1. Prefer Docker CLI if installed on PATH.
+    if let Ok(ver_out) = run_hidden_command(Path::new("docker"), &["--version"]) {
+        if ver_out.status.success() {
+            let version = first_version_line(&ver_out);
+            let info_ok = run_hidden_command(
+                Path::new("docker"),
+                &["info", "--format", "{{.ServerVersion}}"],
+            )
+            .map(|out| out.status.success())
+            .unwrap_or(false)
+                || has_docker_engine_pipe();
+            return SystemCheck {
+                id: "container".to_string(),
+                name: "Docker / Podman".to_string(),
+                state: if info_ok {
+                    CheckState::Ok
+                } else {
+                    CheckState::Unknown
+                },
+                version,
+                detail: Some(if info_ok {
+                    "Docker 运行中，可用于 SWE-Bench 判卷".to_string()
+                } else {
+                    "已检测到 Docker，但守护进程未启动（请启动 Docker Desktop）".to_string()
+                }),
+            };
+        }
+    }
+
+    // 2. Fallback to Podman (PATH or common Windows install locations).
+    if let Some(podman) = find_podman_binary() {
+        let ver_out = run_hidden_command(&podman, &["--version"]).ok();
+        let version = ver_out.as_ref().and_then(first_version_line);
+        let pipe_ok = has_docker_engine_pipe();
+        let machine_ok = run_hidden_command(
+            &podman,
+            &["info", "--format", "{{.Version.Version}}"],
+        )
+        .map(|out| out.status.success())
+        .unwrap_or(false);
+        let ready = pipe_ok || machine_ok;
+        let detail = if pipe_ok {
+            "Podman 运行中，Docker 兼容接口（docker_engine）已就绪".to_string()
+        } else if machine_ok {
+            "Podman 运行中（如 swebench 连接失败，请在 Podman Desktop 开启 Docker 兼容）"
+                .to_string()
+        } else {
+            "已检测到 Podman，但虚拟机未启动（请启动 Podman Machine）".to_string()
+        };
+        return SystemCheck {
+            id: "container".to_string(),
+            name: "Docker / Podman".to_string(),
+            state: if ready {
+                CheckState::Ok
+            } else {
+                CheckState::Unknown
+            },
+            version,
+            detail: Some(detail),
+        };
+    }
+
+    SystemCheck {
+        id: "container".to_string(),
+        name: "Docker / Podman".to_string(),
+        state: CheckState::Missing,
+        version: None,
+        detail: Some("未检测到 Docker 或 Podman（SWE-Bench 判卷必需）".to_string()),
+    }
+}
+
+fn inspect_swebench_python(python: &Path) -> (Vec<String>, Option<PathBuf>) {
+    let script = concat!(
+        "import importlib.util as u, json\n",
+        "req = ['swebench', 'datasets', 'docker']\n",
+        "missing = [m for m in req if u.find_spec(m) is None]\n",
+        "eval_py = None\n",
+        "spec = u.find_spec('swebench.harness.run_evaluation')\n",
+        "if spec and spec.origin:\n",
+        "    eval_py = spec.origin\n",
+        "print(json.dumps({'missing': missing, 'eval_py': eval_py}))\n",
+    );
+    let Ok(output) = run_hidden_command(python, &["-c", script]) else {
+        return (
+            vec![
+                "swebench".to_string(),
+                "datasets".to_string(),
+                "docker".to_string(),
+            ],
+            None,
+        );
+    };
+    if !output.status.success() {
+        return (
+            vec![
+                "swebench".to_string(),
+                "datasets".to_string(),
+                "docker".to_string(),
+            ],
+            None,
+        );
+    }
+    let text = decode_command_output(&output.stdout);
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) else {
+        return (
+            vec![
+                "swebench".to_string(),
+                "datasets".to_string(),
+                "docker".to_string(),
+            ],
+            None,
+        );
+    };
+    let missing = val
+        .get("missing")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default();
+    let eval_py = val
+        .get("eval_py")
+        .and_then(|v| v.as_str())
+        .map(PathBuf::from);
+    (missing, eval_py)
+}
+
+/// Patch Windows CRLF writes inside `swebench/harness/run_evaluation.py`.
+/// Returns `(patched_content, changed)`.
+fn patch_swebench_crlf_source(source: &str) -> (String, bool) {
+    let mut updated = source.to_string();
+    let mut changed = false;
+
+    for (from, to) in [
+        (
+            "eval_file.write_text(eval_script)",
+            "eval_file.write_text(eval_script, newline=\"\\n\")",
+        ),
+        (
+            "patch_file.write_text(patch)",
+            "patch_file.write_text(patch, newline=\"\\n\")",
+        ),
+        (
+            "patch_file.write_text(model_patch)",
+            "patch_file.write_text(model_patch, newline=\"\\n\")",
+        ),
+        (
+            "open(eval_file, \"w\")",
+            "open(eval_file, \"w\", newline=\"\\n\")",
+        ),
+        (
+            "open(patch_file, \"w\")",
+            "open(patch_file, \"w\", newline=\"\\n\")",
+        ),
+        (
+            "open(eval_file, 'w')",
+            "open(eval_file, 'w', newline='\\n')",
+        ),
+        (
+            "open(patch_file, 'w')",
+            "open(patch_file, 'w', newline='\\n')",
+        ),
+    ] {
+        if updated.contains(from) {
+            updated = updated.replace(from, to);
+            changed = true;
+        }
+    }
+
+    (updated, changed)
+}
+
+fn is_swebench_crlf_patched(eval_py: &Path) -> bool {
+    if !cfg!(windows) {
+        return true;
+    }
+    let Ok(source) = std::fs::read_to_string(eval_py) else {
+        return false;
+    };
+    source.contains("newline=\"\\n\"") || source.contains("newline='\\n'")
+}
+
+fn count_jsonl_lines(path: &Path) -> u32 {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return 0;
+    };
+    text.lines().filter(|line| !line.trim().is_empty()).count() as u32
+}
+
+pub fn swebench_diagnostics(
+    host: &impl Host,
+    _request: SwebenchDiagnosticsReq,
+) -> Result<SwebenchDiagnostics> {
+    let container = probe_container_runtime();
+    let repo_root = host
+        .benchmark_repo_root()
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default());
+    let venv_python = swebench_venv_python_path(&repo_root);
+    let venv_exists = venv_python.is_file();
+    let (missing_packages, eval_py) = if venv_exists {
+        inspect_swebench_python(&venv_python)
+    } else {
+        (
+            vec![
+                "swebench".to_string(),
+                "datasets".to_string(),
+                "docker".to_string(),
+            ],
+            None,
+        )
+    };
+    let packages_ready = venv_exists && missing_packages.is_empty();
+    let crlf_patched = eval_py.as_deref().map(is_swebench_crlf_patched);
+    let sample_path = swebench_sample_dataset_path(&repo_root);
+    let sample_exists = sample_path.is_file();
+    let sample_count = if sample_exists {
+        count_jsonl_lines(&sample_path)
+    } else {
+        0
+    };
+    let ready =
+        container.state == CheckState::Ok && venv_exists && packages_ready && sample_exists;
+
+    Ok(SwebenchDiagnostics {
+        container_state: container.state,
+        container_runtime: container.version,
+        container_detail: container.detail.unwrap_or_default(),
+        venv_python: venv_python.to_string_lossy().into_owned(),
+        venv_exists,
+        packages_ready,
+        missing_packages,
+        crlf_patched,
+        sample_dataset_path: sample_path.to_string_lossy().into_owned(),
+        sample_dataset_exists: sample_exists,
+        sample_dataset_count: sample_count,
+        ready,
+    })
+}
+
+pub fn swebench_quick_setup(
+    host: &impl Host,
+    request: SwebenchQuickSetupReq,
+) -> Result<SwebenchQuickSetupRes> {
+    let repo_root = host.benchmark_repo_root().ok_or_else(|| {
+        Error::Validation("未找到仓库根目录（无法创建 target/swebench-venv）".to_string())
+    })?;
+    let venv_dir = repo_root.join("target").join("swebench-venv");
+    let venv_python = swebench_venv_python_path(&repo_root);
+    let sample_path = swebench_sample_dataset_path(&repo_root);
+    let mut logs = String::new();
+    let mut ok = true;
+    let mut fail_summary: Option<String> = None;
+
+    let append_output = |logs: &mut String, label: &str, out: &std::process::Output| {
+        logs.push_str(&format!("\n=== {label} (exit {:?}) ===\n", out.status.code()));
+        let stdout = decode_command_output(&out.stdout);
+        let stderr = decode_command_output(&out.stderr);
+        if !stdout.trim().is_empty() {
+            logs.push_str(&stdout);
+            if !stdout.ends_with('\n') {
+                logs.push('\n');
+            }
+        }
+        if !stderr.trim().is_empty() {
+            logs.push_str(&stderr);
+            if !stderr.ends_with('\n') {
+                logs.push('\n');
+            }
+        }
+    };
+
+    // Step 1: Create venv if missing.
+    if !venv_python.is_file() {
+        let venv_str = venv_dir.to_string_lossy().into_owned();
+        let mut created = false;
+        for (prog, args, label) in [
+            ("uv", vec!["venv", "--python", "3.12", &venv_str], "uv venv"),
+            ("py", vec!["-3.12", "-m", "venv", &venv_str], "py -3.12 -m venv"),
+            ("python", vec!["-m", "venv", &venv_str], "python -m venv"),
+        ] {
+            if let Ok(out) = run_hidden_command(Path::new(prog), &args) {
+                append_output(&mut logs, label, &out);
+                if out.status.success() && venv_python.is_file() {
+                    created = true;
+                    break;
+                }
+            }
+        }
+        if !created {
+            ok = false;
+            fail_summary = Some("创建 target/swebench-venv 失败，请检查 Python 3.12 或 uv".to_string());
+        }
+    }
+
+    // Step 2: Install swebench / datasets / docker if any missing.
+    if ok {
+        let (missing, _) = inspect_swebench_python(&venv_python);
+        if !missing.is_empty() {
+            let py_str = venv_python.to_string_lossy().into_owned();
+            let mut installed = false;
+            if let Ok(out) = run_hidden_command(
+                Path::new("uv"),
+                &["pip", "install", "--python", &py_str, "swebench", "datasets", "docker"],
+            ) {
+                append_output(&mut logs, "uv pip install", &out);
+                if out.status.success() {
+                    installed = true;
+                }
+            }
+            if !installed {
+                if let Ok(out) = run_hidden_command(
+                    &venv_python,
+                    &["-m", "pip", "install", "swebench", "datasets", "docker"],
+                ) {
+                    append_output(&mut logs, "pip install", &out);
+                    if out.status.success() {
+                        installed = true;
+                    }
+                }
+            }
+            if !installed {
+                ok = false;
+                fail_summary = Some("安装 swebench / datasets / docker 失败，请查看日志（如需代理请先在终端安装）".to_string());
+            }
+        }
+    }
+
+    // Step 3: Patch CRLF writes on Windows (idempotent).
+    if ok && cfg!(windows) {
+        let (_, eval_py) = inspect_swebench_python(&venv_python);
+        if let Some(path) = eval_py {
+            if let Ok(source) = std::fs::read_to_string(&path) {
+                let (patched, changed) = patch_swebench_crlf_source(&source);
+                if changed {
+                    if let Err(error) = std::fs::write(&path, patched) {
+                        logs.push_str(&format!("\n[CRLF patch failed]: {error}\n"));
+                    } else {
+                        logs.push_str(&format!("\n[CRLF patched]: {}\n", path.display()));
+                    }
+                } else {
+                    logs.push_str("\n[CRLF]: 无需重复修补\n");
+                }
+            }
+        }
+    }
+
+    // Step 4: Export default first4 sample JSONL if requested and missing.
+    if ok && request.export_sample.unwrap_or(true) && !sample_path.is_file() {
+        if let Some(parent) = sample_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let sample_str = sample_path.to_string_lossy().into_owned();
+        let export_script = format!(
+            "import json\nfrom datasets import load_dataset\nds = load_dataset('SWE-bench/SWE-bench_Lite', split='test')\nwith open(r'{sample_str}', 'w', encoding='utf-8') as f:\n    for i in range(4):\n        f.write(json.dumps(dict(ds[i]), ensure_ascii=False) + '\\n')\nprint('exported 4 instances')\n"
+        );
+        match run_hidden_command(&venv_python, &["-c", &export_script]) {
+            Ok(out) => {
+                append_output(&mut logs, "export sample dataset", &out);
+                if !out.status.success() {
+                    ok = false;
+                    fail_summary = Some("导出 SWE-bench_Lite 前 4 题失败，请查看日志（如需代理请在终端导出）".to_string());
+                }
+            }
+            Err(error) => {
+                ok = false;
+                logs.push_str(&format!("\n[export failed]: {error}\n"));
+                fail_summary = Some(format!("导出样本题库失败：{error}"));
+            }
+        }
+    }
+
+    let diagnostics = swebench_diagnostics(host, SwebenchDiagnosticsReq {})?;
+    let summary = if let Some(msg) = fail_summary {
+        msg
+    } else if diagnostics.ready {
+        "SWE-Bench 环境与默认样本题库已全部就绪".to_string()
+    } else if diagnostics.container_state != CheckState::Ok {
+        "Python 环境与题库已准备，但 Docker / Podman 尚未就绪".to_string()
+    } else {
+        "SWE-Bench 快速准备已执行完成，请查看诊断状态".to_string()
+    };
+
+    Ok(SwebenchQuickSetupRes {
+        ok,
+        summary,
+        output: logs.trim().to_string(),
+        diagnostics,
     })
 }
 
@@ -3045,5 +3521,18 @@ mod tests {
         assert_eq!(parsed_arr[0].id, "sympy__sympy-1");
 
         std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn patch_swebench_crlf_source_is_idempotent() {
+        let sample = "eval_file.write_text(eval_script)\npatch_file.write_text(model_patch)\n";
+        let (patched, changed) = patch_swebench_crlf_source(sample);
+        assert!(changed);
+        assert!(patched.contains("eval_file.write_text(eval_script, newline=\"\\n\")"));
+        assert!(patched.contains("patch_file.write_text(model_patch, newline=\"\\n\")"));
+
+        let (second, changed_again) = patch_swebench_crlf_source(&patched);
+        assert!(!changed_again);
+        assert_eq!(second, patched);
     }
 }

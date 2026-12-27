@@ -61,3 +61,7 @@ export type { PluginDiagnostics } from "./PluginDiagnostics";
 export type { PluginDiagnosticsReq } from "./PluginDiagnosticsReq";
 export type { PluginStatus } from "./PluginStatus";
 export type { ProfilePluginStatus } from "./ProfilePluginStatus";
+export type { SwebenchDiagnostics } from "./SwebenchDiagnostics";
+export type { SwebenchDiagnosticsReq } from "./SwebenchDiagnosticsReq";
+export type { SwebenchQuickSetupReq } from "./SwebenchQuickSetupReq";
+export type { SwebenchQuickSetupRes } from "./SwebenchQuickSetupRes";

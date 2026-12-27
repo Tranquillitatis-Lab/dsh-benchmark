@@ -4473,6 +4473,20 @@ button {
   font-size: var(--fs-xs);
 }
 
+.swebench-setup-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+.swebench-cmd-block {
+  margin: 8px 0 0;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 @media (max-width: 960px) {
   .dataset-config-grid,
   .dataset-dual-grid {

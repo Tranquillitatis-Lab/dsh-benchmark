@@ -6,8 +6,18 @@ import type {
   PluginDiagnostics,
   PluginStatus,
   ProfilePluginStatus,
+  SwebenchDiagnostics,
+  SwebenchQuickSetupRes,
   SystemStatus,
 } from "@app/shared";
+
+const MANUAL_SETUP_COMMANDS = `# 1) 创建 Python 3.12 虚拟环境并安装 swebench / datasets / docker
+uv venv --python 3.12 target/swebench-venv
+uv pip install --python target/swebench-venv/Scripts/python.exe swebench datasets docker
+
+# 2) 导出 SWE-bench_Lite 前 4 题（桌面端会自动探测此默认路径）
+New-Item -ItemType Directory -Force target/experiments/data | Out-Null
+target/swebench-venv/Scripts/python.exe -c "import json; from datasets import load_dataset; ds=load_dataset('SWE-bench/SWE-bench_Lite', split='test'); f=open('target/experiments/data/swebench-lite-first4.jsonl','w',encoding='utf-8'); [f.write(json.dumps(dict(ds[i]),ensure_ascii=False)+'\\n') for i in range(4)]; f.close()"`;
 
 interface PluginInstallOutcome {
   ok: boolean;
@@ -80,6 +90,13 @@ export function PluginDiagnosticsPage({ platform }: PluginDiagnosticsPageProps) 
   const [loadingProfile, setLoadingProfile] = useState(true);
   const [installingId, setInstallingId] = useState<string | null>(null);
   const [installResults, setInstallResults] = useState<Record<string, PluginInstallOutcome>>({});
+  const [sweDiag, setSweDiag] = useState<SwebenchDiagnostics | null>(null);
+  const [sweError, setSweError] = useState<string | null>(null);
+  const [sweUnsupported, setSweUnsupported] = useState(false);
+  const [loadingSwe, setLoadingSwe] = useState(true);
+  const [runningSweSetup, setRunningSweSetup] = useState(false);
+  const [sweSetupResult, setSweSetupResult] = useState<PluginInstallOutcome | null>(null);
+  const [copiedCommands, setCopiedCommands] = useState(false);
 
   async function checkSystem() {
     setCheckingSystem(true);
@@ -126,10 +143,63 @@ export function PluginDiagnosticsPage({ platform }: PluginDiagnosticsPageProps) 
     }
   }
 
+  async function loadSwebench() {
+    setLoadingSwe(true);
+    setSweError(null);
+    setSweUnsupported(false);
+    try {
+      setSweDiag(await platform.rpc<SwebenchDiagnostics>("swebench_diagnostics"));
+    } catch (cause) {
+      if (cause instanceof RpcError && cause.code === "unsupported") {
+        setSweUnsupported(true);
+      } else {
+        setSweError(cause instanceof Error ? cause.message : String(cause));
+      }
+    } finally {
+      setLoadingSwe(false);
+    }
+  }
+
+  async function runSwebenchQuickSetup() {
+    if (runningSweSetup) return;
+    setRunningSweSetup(true);
+    setSweSetupResult(null);
+    try {
+      const res = await platform.rpc<SwebenchQuickSetupRes>("swebench_quick_setup", {
+        exportSample: true,
+      });
+      setSweDiag(res.diagnostics);
+      setSweSetupResult({
+        ok: res.ok,
+        summary: res.summary,
+        output: res.output || undefined,
+      });
+      void checkSystem();
+    } catch (cause) {
+      setSweSetupResult({
+        ok: false,
+        summary: cause instanceof Error ? cause.message : String(cause),
+      });
+    } finally {
+      setRunningSweSetup(false);
+    }
+  }
+
+  async function copyManualCommands() {
+    try {
+      await navigator.clipboard.writeText(MANUAL_SETUP_COMMANDS);
+      setCopiedCommands(true);
+      setTimeout(() => setCopiedCommands(false), 2000);
+    } catch {
+      setSweSetupResult({ ok: false, summary: "复制到剪贴板失败，请手动展开命令复制" });
+    }
+  }
+
   function refreshAll() {
     void checkSystem();
     void loadPlugins();
     void loadProfile();
+    void loadSwebench();
   }
 
   async function buildAndInstall(pluginId: string) {
@@ -182,7 +252,8 @@ export function PluginDiagnosticsPage({ platform }: PluginDiagnosticsPageProps) 
   const nodeReady = nodeCheck?.state === "ok";
   const cliReady = Boolean(profile?.desktopCliPath) || dshCheck?.state === "ok";
   const envClean = diagnostics ? diagnostics.envWarnings.length === 0 : null;
-  const anyBusy = checkingSystem || loadingPlugins || loadingProfile || installingId !== null;
+  const anyBusy =
+    checkingSystem || loadingPlugins || loadingProfile || loadingSwe || installingId !== null || runningSweSetup;
 
   return (
     <div className="settings-page">
@@ -285,6 +356,122 @@ export function PluginDiagnosticsPage({ platform }: PluginDiagnosticsPageProps) 
               ))}
             </div>
           </div>
+        ) : null}
+      </section>
+
+      <section className="check-card diag-card" aria-label="SWE-Bench 快速准备">
+        <header className="check-card-header">
+          <div>
+            <h3>SWE-Bench 快速准备</h3>
+            <p className="check-card-subtitle">
+              检测 Docker / Podman 容器环境、Python swebench 虚拟环境及默认样本题库，支持一键初始化
+            </p>
+          </div>
+          <div className="bench-inline-actions">
+            {sweDiag ? (
+              <span className={`diag-state-pill ${sweDiag.ready ? "is-ok" : "is-unknown"}`}>
+                {sweDiag.ready ? "全部就绪" : "待准备"}
+              </span>
+            ) : null}
+            <button
+              className="ghost-button"
+              onClick={() => void loadSwebench()}
+              disabled={loadingSwe || runningSweSetup}
+            >
+              {loadingSwe ? "检测中…" : "重新检测"}
+            </button>
+          </div>
+        </header>
+
+        {sweUnsupported ? (
+          <p className="check-meta">浏览器预览不支持检测容器运行时或初始化 Python 环境；请使用 Tauri 桌面宿主。</p>
+        ) : sweError ? (
+          <p className="check-error">检测失败：{sweError}</p>
+        ) : sweDiag ? (
+          <>
+            <div className="preflight-grid">
+              <div className={`preflight-item is-${sweDiag.containerState}`}>
+                <span className="preflight-label">Docker / Podman</span>
+                <strong className="preflight-value">
+                  {sweDiag.containerState === "ok"
+                    ? (sweDiag.containerRuntime ?? "已就绪")
+                    : sweDiag.containerState === "missing"
+                      ? "未安装"
+                      : "未启动"}
+                </strong>
+                <span className="check-meta">{sweDiag.containerDetail}</span>
+              </div>
+
+              <div
+                className={`preflight-item is-${
+                  sweDiag.venvExists && sweDiag.packagesReady ? "ok" : sweDiag.venvExists ? "unknown" : "missing"
+                }`}
+              >
+                <span className="preflight-label">Python swebench 环境</span>
+                <strong className="preflight-value">
+                  {sweDiag.packagesReady
+                    ? "已就绪"
+                    : sweDiag.venvExists
+                      ? `缺少：${sweDiag.missingPackages.join(", ")}`
+                      : "未创建 venv"}
+                </strong>
+                <span className="check-meta">
+                  {sweDiag.crlfPatched === true
+                    ? "CRLF 修补已就绪"
+                    : sweDiag.crlfPatched === false
+                      ? "待修补 Windows CRLF"
+                      : "target/swebench-venv"}
+                </span>
+              </div>
+
+              <div className={`preflight-item is-${sweDiag.sampleDatasetExists ? "ok" : "missing"}`}>
+                <span className="preflight-label">默认样本题库</span>
+                <strong className="preflight-value">
+                  {sweDiag.sampleDatasetExists
+                    ? `已就绪（${sweDiag.sampleDatasetCount} 题）`
+                    : "未导出"}
+                </strong>
+                <span className="check-meta">swebench-lite-first4.jsonl</span>
+              </div>
+            </div>
+
+            <div className="swebench-setup-actions">
+              <button
+                type="button"
+                className="primary-button"
+                onClick={() => void runSwebenchQuickSetup()}
+                disabled={runningSweSetup}
+              >
+                {runningSweSetup ? "正在准备环境…" : "一键准备 SWE-Bench 环境"}
+              </button>
+              <button
+                type="button"
+                className="ghost-button"
+                onClick={() => void copyManualCommands()}
+              >
+                {copiedCommands ? "已复制命令" : "复制手动准备命令"}
+              </button>
+            </div>
+
+            {sweSetupResult ? (
+              <div className={sweSetupResult.ok ? "diag-install-status is-ok" : "diag-install-status is-error"}>
+                <p>{sweSetupResult.summary}</p>
+                {sweSetupResult.output ? (
+                  <details className="diag-install-log" open={!sweSetupResult.ok}>
+                    <summary>查看准备日志</summary>
+                    <pre>{sweSetupResult.output}</pre>
+                  </details>
+                ) : null}
+              </div>
+            ) : null}
+
+            <details className="diag-install-log">
+              <summary>查看手动 PowerShell 准备命令</summary>
+              <pre className="swebench-cmd-block">{MANUAL_SETUP_COMMANDS}</pre>
+            </details>
+          </>
+        ) : loadingSwe ? (
+          <p className="check-meta">正在检测 SWE-Bench 环境…</p>
         ) : null}
       </section>
 

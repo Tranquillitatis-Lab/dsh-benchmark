@@ -13,7 +13,8 @@ use app_rpc_schema::{
     BenchmarkTaskCatalogItem, BenchmarkTaskCatalogReq, BenchmarkTaskRerunReq, DatabaseInfo, DatabaseInfoReq, OpenDatabaseDirectoryReq,
     PickDirectoryReq, PluginBuildInstallReq, PluginBuildInstallRes, PluginDiagnostics,
     PluginDiagnosticsReq, SaveTextFileReq, Settings, SettingsGetReq,
-    SettingsSetReq, SystemStatus, SystemStatusReq, TestPreset, TestPresetDeleteReq,
+    SettingsSetReq, SwebenchDiagnostics, SwebenchDiagnosticsReq, SwebenchQuickSetupReq,
+    SwebenchQuickSetupRes, SystemStatus, SystemStatusReq, TestPreset, TestPresetDeleteReq,
     TestPresetListReq, TestPresetUpsertReq,
 };
 use serde_json::Value;
@@ -185,6 +186,14 @@ pub fn build_router() -> RpcRouter<AppCtx> {
     router.register(
         "plugin_build_install",
         rpc_handler_async!(plugin_build_install),
+    );
+    router.register(
+        "swebench_diagnostics",
+        rpc_handler_async!(swebench_diagnostics),
+    );
+    router.register(
+        "swebench_quick_setup",
+        rpc_handler_async!(swebench_quick_setup),
     );
 
     router
@@ -445,4 +454,22 @@ async fn plugin_build_install(
     tauri::async_runtime::spawn_blocking(move || app_commands::plugin_build_install(&ctx, request))
         .await
         .map_err(|error| CommandError::Runner(format!("编译安装任务中断：{error}")))?
+}
+
+async fn swebench_diagnostics(
+    ctx: AppCtx,
+    request: SwebenchDiagnosticsReq,
+) -> Result<SwebenchDiagnostics, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || app_commands::swebench_diagnostics(&ctx, request))
+        .await
+        .map_err(|error| CommandError::Runner(format!("SWE-Bench 环境检测中断：{error}")))?
+}
+
+async fn swebench_quick_setup(
+    ctx: AppCtx,
+    request: SwebenchQuickSetupReq,
+) -> Result<SwebenchQuickSetupRes, CommandError> {
+    tauri::async_runtime::spawn_blocking(move || app_commands::swebench_quick_setup(&ctx, request))
+        .await
+        .map_err(|error| CommandError::Runner(format!("SWE-Bench 快速准备中断：{error}")))?
 }

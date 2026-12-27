@@ -424,6 +424,43 @@ pub struct PluginBuildInstallRes {
     pub output: String,
 }
 
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SwebenchDiagnosticsReq {}
+
+#[derive(Debug, Clone, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SwebenchDiagnostics {
+    pub container_state: CheckState,
+    pub container_runtime: Option<String>,
+    pub container_detail: String,
+    pub venv_python: String,
+    pub venv_exists: bool,
+    pub packages_ready: bool,
+    pub missing_packages: Vec<String>,
+    pub crlf_patched: Option<bool>,
+    pub sample_dataset_path: String,
+    pub sample_dataset_exists: bool,
+    pub sample_dataset_count: u32,
+    pub ready: bool,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SwebenchQuickSetupReq {
+    #[serde(default)]
+    pub export_sample: Option<bool>,
+}
+
+#[derive(Debug, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+pub struct SwebenchQuickSetupRes {
+    pub ok: bool,
+    pub summary: String,
+    pub output: String,
+    pub diagnostics: SwebenchDiagnostics,
+}
+
 /// One line of the runner's `events.ndjson`, delivered to the UI as
 /// `bench://event`. Unknown runner fields are allowed.
 #[derive(Debug, Serialize, Deserialize, TS)]
@@ -483,6 +520,8 @@ pub struct RpcSchema {
     pub benchmark_profile_inspect: (BenchmarkProfileInspectReq, BenchmarkProfileInspect),
     pub plugin_diagnostics: (PluginDiagnosticsReq, PluginDiagnostics),
     pub plugin_build_install: (PluginBuildInstallReq, PluginBuildInstallRes),
+    pub swebench_diagnostics: (SwebenchDiagnosticsReq, SwebenchDiagnostics),
+    pub swebench_quick_setup: (SwebenchQuickSetupReq, SwebenchQuickSetupRes),
 }
 
 #[derive(TS)]
@@ -523,4 +562,6 @@ pub const COMMANDS: &[&str] = &[
     "benchmark_profile_inspect",
     "plugin_diagnostics",
     "plugin_build_install",
+    "swebench_diagnostics",
+    "swebench_quick_setup",
 ];

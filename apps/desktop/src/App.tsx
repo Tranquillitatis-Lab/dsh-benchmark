@@ -680,15 +680,39 @@ export function App({ store, platform }: AppProps) {
   const recentRuns = runs?.slice(0, 4) ?? [];
   const windowControls = platform.capabilities.windowControls ? platform.windowControls : undefined;
 
+  async function handleToggleMaximize() {
+    if (!windowControls) return;
+    try {
+      await windowControls.toggleMaximize();
+      const maximized = await windowControls.isMaximized();
+      setIsMaximized(maximized);
+    } catch {
+      // Ignore window state errors during teardown.
+    }
+  }
+
   return (
     <main className={appClasses}>
-      <header className="topbar" data-tauri-drag-region>
-        <div className="topbar-left" data-tauri-drag-region>
-          <div className="topbar-brand" data-tauri-drag-region>
+      <header
+        className="topbar"
+        onMouseDown={(event) => {
+          if (!windowControls || event.button !== 0) return;
+          const target = event.target as HTMLElement | null;
+          if (target?.closest("button, a, input, select, textarea, [role='button']")) return;
+          if (event.detail === 2) {
+            event.preventDefault();
+            void handleToggleMaximize();
+          } else if (event.detail === 1) {
+            void windowControls.startDragging();
+          }
+        }}
+      >
+        <div className="topbar-left">
+          <div className="topbar-brand">
             <span className="brand-mark">
               <BrandLogo />
             </span>
-            <span className="topbar-title" data-tauri-drag-region>
+            <span className="topbar-title">
               dsh-benchmark
             </span>
           </div>
@@ -713,9 +737,9 @@ export function App({ store, platform }: AppProps) {
           </nav>
         </div>
 
-        <div className="topbar-drag-spacer" data-tauri-drag-region />
+        <div className="topbar-drag-spacer" />
 
-        <div className="topbar-right" data-tauri-drag-region>
+        <div className="topbar-right">
           {systemStatus ? (
             <button
               type="button"
@@ -766,7 +790,7 @@ export function App({ store, platform }: AppProps) {
                 <button
                   type="button"
                   className="win-btn"
-                  onClick={() => void windowControls.toggleMaximize()}
+                  onClick={() => void handleToggleMaximize()}
                   title={isMaximized ? "还原" : "最大化"}
                   aria-label={isMaximized ? "还原" : "最大化"}
                 >
