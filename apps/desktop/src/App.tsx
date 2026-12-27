@@ -1,13 +1,15 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useSyncExternalStore, useState } from "react";
 import type { ModelStore } from "@app/model-store";
 import { RpcError, type Platform } from "@app/platform";
-import type { BenchEvent, BenchmarkRun, Settings, SystemStatus } from "@app/shared";
+import type { BenchEvent, BenchmarkRun, BenchmarkRunDetail, BenchmarkRunStartRes, Settings, SystemStatus } from "@app/shared";
 
 import { PerformanceSummary } from "./PerformancePage";
+import type { DatasetBatchStartPayload } from "./DatasetsPage";
 
 const SettingsPage = lazy(() => import("./SettingsPage").then((m) => ({ default: m.SettingsPage })));
 const TestPresets = lazy(() => import("./TestPresets").then((m) => ({ default: m.TestPresets })));
 const BenchmarksPage = lazy(() => import("./BenchmarksPage").then((m) => ({ default: m.BenchmarksPage })));
+const DatasetsPage = lazy(() => import("./DatasetsPage").then((m) => ({ default: m.DatasetsPage })));
 const PluginDiagnosticsPage = lazy(() => import("./PluginDiagnosticsPage").then((m) => ({ default: m.PluginDiagnosticsPage })));
 const RunsPage = lazy(() => import("./RunsPage").then((m) => ({ default: m.RunsPage })));
 const ReportsPage = lazy(() => import("./ReportsPage").then((m) => ({ default: m.ReportsPage })));
@@ -97,6 +99,27 @@ const MENU_ITEMS = [
         aria-hidden="true"
       >
         <path d="M5 4.5 19.5 12 5 19.5Z" />
+      </svg>
+    ),
+  },
+  {
+    id: "datasets",
+    label: "数据集评测",
+    icon: (
+      <svg
+        viewBox="0 0 24 24"
+        width="18"
+        height="18"
+        fill="none"
+        stroke="currentColor"
+        strokeWidth="1.8"
+        strokeLinecap="round"
+        strokeLinejoin="round"
+        aria-hidden="true"
+      >
+        <ellipse cx="12" cy="5.5" rx="7.5" ry="2.8" />
+        <path d="M4.5 5.5v6.5c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8V5.5" />
+        <path d="M4.5 12v6.5c0 1.55 3.36 2.8 7.5 2.8s7.5-1.25 7.5-2.8V12" />
       </svg>
     ),
   },
@@ -460,6 +483,15 @@ export function App({ store, platform }: AppProps) {
   const [runs, setRuns] = useState<BenchmarkRun[] | null>(null);
   const [runsUnsupported, setRunsUnsupported] = useState(false);
   const [overviewRefreshKey, setOverviewRefreshKey] = useState(0);
+  const [datasetBatchQueue, setDatasetBatchQueue] = useState<{
+    payload: DatasetBatchStartPayload;
+    currentIndex: number;
+    activeRunId: string;
+  } | null>(null);
+  const [datasetBatchError, setDatasetBatchError] = useState<string | null>(null);
+  const batchQueueRef = useRef(datasetBatchQueue);
+  batchQueueRef.current = datasetBatchQueue;
+  const advancingBatchRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -521,6 +553,43 @@ export function App({ store, platform }: AppProps) {
     void loadRuns();
   }, [activeMenuId, loadRuns]);
 
+  const startDatasetBatchPreset = useCallback(
+    async (payload: DatasetBatchStartPayload, index: number): Promise<string> => {
+      const preset = payload.presets[index];
+      const res = await platform.rpc<BenchmarkRunStartRes>("benchmark_run_start", {
+        tasks: payload.tasks,
+        suite: payload.suite,
+        datasetPath: payload.datasetPath,
+        swebenchDataset: payload.swebenchDataset,
+        swebenchPython: payload.swebenchPython,
+        noGrade: payload.noGrade,
+        preset,
+        timeoutMs: payload.timeoutMs,
+        retries: payload.retries,
+        minimize: payload.minimize,
+        concurrency: 1,
+      });
+      return res.runId;
+    },
+    [platform],
+  );
+
+  const handleStartDatasetBatch = useCallback(
+    async (payload: DatasetBatchStartPayload) => {
+      setDatasetBatchError(null);
+      const runId = await startDatasetBatchPreset(payload, 0);
+      setDatasetBatchQueue({
+        payload,
+        currentIndex: 0,
+        activeRunId: runId,
+      });
+      setFocusRunId(runId);
+      setActiveMenuId("perf");
+      void loadRuns();
+    },
+    [startDatasetBatchPreset, loadRuns],
+  );
+
   useEffect(() => {
     const unsubscribe = platform.listen<BenchEvent>("bench://event", (event) => {
       if (
@@ -532,11 +601,45 @@ export function App({ store, platform }: AppProps) {
         void loadRuns();
         setOverviewRefreshKey((k) => k + 1);
       }
+      if (event.kind === "run_finished") {
+        const queue = batchQueueRef.current;
+        if (!queue || event.runId !== queue.activeRunId || advancingBatchRef.current) return;
+        advancingBatchRef.current = true;
+        void (async () => {
+          try {
+            const detail = await platform.rpc<BenchmarkRunDetail>("benchmark_run_get", {
+              runId: queue.activeRunId,
+            });
+            if (detail.run.cancelled || detail.run.status === "cancelled") {
+              setDatasetBatchQueue(null);
+              return;
+            }
+            const nextIndex = queue.currentIndex + 1;
+            if (nextIndex >= queue.payload.presets.length) {
+              setDatasetBatchQueue(null);
+              return;
+            }
+            const nextRunId = await startDatasetBatchPreset(queue.payload, nextIndex);
+            setDatasetBatchQueue({
+              payload: queue.payload,
+              currentIndex: nextIndex,
+              activeRunId: nextRunId,
+            });
+            setFocusRunId(nextRunId);
+            void loadRuns();
+          } catch (error) {
+            setDatasetBatchError(error instanceof Error ? error.message : String(error));
+            setDatasetBatchQueue(null);
+          } finally {
+            advancingBatchRef.current = false;
+          }
+        })();
+      }
     });
     return () => {
       unsubscribe();
     };
-  }, [platform, loadRuns]);
+  }, [platform, loadRuns, startDatasetBatchPreset]);
 
   async function toggleTheme() {
     const settings: Settings = {
@@ -706,6 +809,39 @@ export function App({ store, platform }: AppProps) {
       </aside>
 
       <section className="content" aria-label="内容区">
+        {datasetBatchQueue || datasetBatchError ? (
+          <div className="batch-queue-banner" role="status">
+            {datasetBatchQueue ? (
+              <>
+                <span>
+                  批量评测：正在运行第{" "}
+                  <strong>
+                    {datasetBatchQueue.currentIndex + 1} / {datasetBatchQueue.payload.presets.length}
+                  </strong>{" "}
+                  个预设（<strong>{datasetBatchQueue.payload.presets[datasetBatchQueue.currentIndex]}</strong>）
+                </span>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => setDatasetBatchQueue(null)}
+                >
+                  停止后续队列
+                </button>
+              </>
+            ) : (
+              <>
+                <span className="check-error">批量评测队列中断：{datasetBatchError}</span>
+                <button
+                  type="button"
+                  className="ghost-button"
+                  onClick={() => setDatasetBatchError(null)}
+                >
+                  关闭
+                </button>
+              </>
+            )}
+          </div>
+        ) : null}
         <div className="page" hidden={activeMenuId !== "overview"}>
           <div className="overview-page">
             <div className="kpi-grid" aria-label="关键指标概览">
@@ -822,6 +958,17 @@ export function App({ store, platform }: AppProps) {
                 setFocusRunId(runId);
                 setActiveMenuId("perf");
               }}
+            />
+          </Suspense>
+        </div>
+
+        <div className="page" hidden={activeMenuId !== "datasets"}>
+          <Suspense fallback={<p className="page-placeholder">加载中…</p>}>
+            <DatasetsPage
+              platform={platform}
+              active={activeMenuId === "datasets"}
+              batchBusy={datasetBatchQueue !== null}
+              onStartBatch={handleStartDatasetBatch}
             />
           </Suspense>
         </div>

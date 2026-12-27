@@ -3,6 +3,7 @@ use app_core::{BenchmarkRun, QueryManager};
 use app_rpc::{RpcError, RpcRouter, rpc_handler_async};
 use app_rpc_schema::{
     AppMetadata, AppMetadataReq, BenchmarkArtifactReadReq, BenchmarkArtifactReadRes,
+    BenchmarkDatasetCatalogReq, BenchmarkDatasetCatalogRes,
     BenchmarkExportSessionReq, BenchmarkExportSessionRes, BenchmarkMirroredSession,
     BenchmarkPerformance, BenchmarkPerformanceReq, BenchmarkProfileInspect,
     BenchmarkProfileInspectReq, BenchmarkRunCancelReq, BenchmarkRunDeleteReq, BenchmarkRunDetail,
@@ -168,6 +169,10 @@ pub fn build_router() -> RpcRouter<AppCtx> {
     router.register(
         "benchmark_task_catalog",
         rpc_handler_async!(benchmark_task_catalog),
+    );
+    router.register(
+        "benchmark_dataset_catalog",
+        rpc_handler_async!(benchmark_dataset_catalog),
     );
     router.register(
         "benchmark_profile_inspect",
@@ -410,6 +415,13 @@ async fn benchmark_task_catalog(
     request: BenchmarkTaskCatalogReq,
 ) -> Result<Vec<BenchmarkTaskCatalogItem>, CommandError> {
     Ok(app_commands::benchmark_task_catalog(&ctx, request)?)
+}
+
+async fn benchmark_dataset_catalog(
+    ctx: AppCtx,
+    request: BenchmarkDatasetCatalogReq,
+) -> Result<BenchmarkDatasetCatalogRes, CommandError> {
+    Ok(app_commands::benchmark_dataset_catalog(&ctx, request)?)
 }
 
 async fn benchmark_profile_inspect(

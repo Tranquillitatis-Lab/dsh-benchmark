@@ -15,6 +15,7 @@ import {
   isBaselineRun,
   runPluginTags,
   runPresetDisplayName,
+  runSuiteTag,
 } from "./presetHelpers";
 
 interface RunsPageProps {
@@ -804,9 +805,10 @@ export function RunsPage({ platform, active = true, focusRunId }: RunsPageProps)
                       {(() => {
                         const baseline = isBaselineRun(run, baselineNames);
                         const plugins = runPluginTags(run, presets);
-                        if (!baseline && plugins.length === 0) return null;
+                        const suite = runSuiteTag(run);
                         return (
                           <span className="bench-run-badge-row">
+                            <span className={`suite-tag ${suite.className}`}>{suite.label}</span>
                             {baseline ? <span className="baseline-tag">基准测试</span> : null}
                             {plugins.map((plugin) => (
                               <span key={plugin} className="plugin-tag">
@@ -887,6 +889,9 @@ export function RunsPage({ platform, active = true, focusRunId }: RunsPageProps)
                   <span>预设</span>
                   <strong className="bench-summary-preset">
                     <span>{runPresetDisplayName(selected)}</span>
+                    <span className={`suite-tag ${runSuiteTag(selected).className}`}>
+                      {runSuiteTag(selected).label}
+                    </span>
                     {isBaselineRun(selected, baselineNames) ? (
                       <span className="baseline-tag">基准测试</span>
                     ) : null}

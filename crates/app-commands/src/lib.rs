@@ -1,8 +1,10 @@
 use app_core::{
-    BenchmarkRun, BenchmarkSettings, QueryManager, Settings, UpdateSource, new_benchmark_run_id,
+    BenchmarkRun, BenchmarkRunMeta, BenchmarkSettings, QueryManager, Settings, UpdateSource,
+    new_benchmark_run_id,
 };
 use app_rpc_schema::{
     AppMetadata, AppMetadataReq, BenchmarkArtifactReadReq, BenchmarkArtifactReadRes,
+    BenchmarkDatasetCatalogItem, BenchmarkDatasetCatalogReq, BenchmarkDatasetCatalogRes,
     BenchmarkExportSessionReq, BenchmarkExportSessionRes, BenchmarkMirroredSession,
     BenchmarkPerformance, BenchmarkPerformanceReq, BenchmarkProfileInspect,
     BenchmarkProfileInspectReq, BenchmarkRunCancelReq, BenchmarkRunDeleteReq, BenchmarkRunDetail,
@@ -80,6 +82,16 @@ pub struct BenchmarkRequest {
     /// Passed to the runner as `--exe`; absent lets the launcher resolve the
     /// installed desktop app like a normal CLI run.
     pub dsh_exe: Option<PathBuf>,
+    /// Benchmark suite: `None` / `"builtin"` or `"swebench"`.
+    pub suite: Option<String>,
+    /// Local SWE-bench JSON/JSONL dataset file path.
+    pub dataset_path: Option<PathBuf>,
+    /// Official SWE-bench harness dataset name/path.
+    pub swebench_dataset: Option<String>,
+    /// Optional Python executable with the `swebench` package installed.
+    pub swebench_python: Option<PathBuf>,
+    /// Skip official SWE-bench grading and record patch/metrics only.
+    pub no_grade: bool,
 }
 
 /// Narrow surface a use case needs from its host.
@@ -297,6 +309,47 @@ pub fn benchmark_run_start(
         .as_deref()
         .map(PathBuf::from)
         .or_else(|| detect_desktop_exe_path(app_settings.dsh_install_dir.as_deref()));
+    let suite = trim_optional(request.suite);
+    match suite.as_deref() {
+        None | Some("builtin") | Some("swebench") => {}
+        Some("terminal-bench") => {
+            return Err(Error::Validation(
+                "Terminal-Bench 暂未接入桌面端运行，请先使用命令行 tools/experiments/cli.ts".to_string(),
+            ));
+        }
+        Some(other) => {
+            return Err(Error::Validation(format!(
+                "不支持的测试套件：{other}"
+            )));
+        }
+    }
+    let is_swebench = suite.as_deref() == Some("swebench");
+    let dataset_path = trim_optional(request.dataset_path);
+    if is_swebench {
+        let Some(ref path_str) = dataset_path else {
+            return Err(Error::Validation("SWE-Bench 需要指定题库文件路径".to_string()));
+        };
+        if !Path::new(path_str).is_file() {
+            return Err(Error::Validation(format!(
+                "找不到 SWE-Bench 题库文件：{path_str}"
+            )));
+        }
+    }
+    let swebench_dataset = if is_swebench {
+        trim_optional(request.swebench_dataset)
+    } else {
+        None
+    };
+    let swebench_python = if is_swebench {
+        trim_optional(request.swebench_python)
+    } else {
+        None
+    };
+    let no_grade = if is_swebench {
+        request.no_grade.unwrap_or(false)
+    } else {
+        false
+    };
     let launch = BenchmarkRequest {
         task_ids: tasks.clone(),
         preset: launch_preset,
@@ -310,18 +363,30 @@ pub fn benchmark_run_start(
         artifact_dir: artifact_dir.clone(),
         runner_path: settings.runner_path.as_deref().map(PathBuf::from),
         dsh_exe,
+        suite: suite.clone(),
+        dataset_path: dataset_path.as_deref().map(PathBuf::from),
+        swebench_dataset: swebench_dataset.clone(),
+        swebench_python: swebench_python.as_deref().map(PathBuf::from),
+        no_grade,
     };
 
     // Preflight before the DB row exists: a bad Node/runner/credentials setup
     // should fail loudly without leaving a phantom run in the history.
     host.check_benchmark(&launch, &source_home_path)?;
-    host.db().create_benchmark_run(
+    host.db().create_benchmark_run_with_meta(
         &run_id,
         &artifact_root,
         &artifact_dir,
         Some(&source_home_record),
         run_preset_record.as_deref(),
         &tasks,
+        BenchmarkRunMeta {
+            suite,
+            dataset_path,
+            swebench_dataset,
+            swebench_python,
+            no_grade,
+        },
     )?;
 
     if let Err(error) = host.start_benchmark(&run_id, &launch) {
@@ -502,6 +567,11 @@ pub fn benchmark_task_rerun(host: &impl Host, request: BenchmarkTaskRerunReq) ->
         artifact_dir: PathBuf::from(&run.artifact_dir),
         runner_path: settings.runner_path.as_deref().map(PathBuf::from),
         dsh_exe,
+        suite: run.suite.clone(),
+        dataset_path: run.dataset_path.as_deref().map(PathBuf::from),
+        swebench_dataset: run.swebench_dataset.clone(),
+        swebench_python: run.swebench_python.as_deref().map(PathBuf::from),
+        no_grade: run.no_grade,
     };
 
     host.check_benchmark(&launch, &source_home_path)?;
@@ -672,6 +742,170 @@ pub fn benchmark_task_catalog(
         });
     }
     items.sort_by(|left, right| left.id.cmp(&right.id));
+    Ok(items)
+}
+
+pub fn benchmark_dataset_catalog(
+    host: &impl Host,
+    request: BenchmarkDatasetCatalogReq,
+) -> Result<BenchmarkDatasetCatalogRes> {
+    let suite = request.suite.trim().to_string();
+    match suite.as_str() {
+        "swebench" => {
+            let explicit = trim_optional(request.data_path);
+            let resolved_path = if let Some(path_str) = explicit {
+                PathBuf::from(path_str)
+            } else {
+                let Some(root) = host.benchmark_repo_root() else {
+                    return Ok(BenchmarkDatasetCatalogRes {
+                        suite,
+                        data_path: None,
+                        items: Vec::new(),
+                    });
+                };
+                let default_path = root
+                    .join("target")
+                    .join("experiments")
+                    .join("data")
+                    .join("swebench-lite-first4.jsonl");
+                if !default_path.is_file() {
+                    return Ok(BenchmarkDatasetCatalogRes {
+                        suite,
+                        data_path: None,
+                        items: Vec::new(),
+                    });
+                }
+                default_path
+            };
+            if !resolved_path.is_file() {
+                return Err(Error::Validation(format!(
+                    "找不到 SWE-Bench 题库文件：{}",
+                    resolved_path.display()
+                )));
+            }
+            let text = std::fs::read_to_string(&resolved_path).map_err(|error| {
+                Error::Validation(format!("读取题库失败 ({}): {error}", resolved_path.display()))
+            })?;
+            let items = parse_swebench_catalog(&text, &resolved_path)?;
+            Ok(BenchmarkDatasetCatalogRes {
+                suite,
+                data_path: Some(resolved_path.to_string_lossy().into_owned()),
+                items,
+            })
+        }
+        "terminal-bench" => Ok(BenchmarkDatasetCatalogRes {
+            suite,
+            data_path: trim_optional(request.data_path),
+            items: Vec::new(),
+        }),
+        other => Err(Error::Validation(format!("不支持的测试套件：{other}"))),
+    }
+}
+
+fn parse_swebench_catalog(text: &str, path: &Path) -> Result<Vec<BenchmarkDatasetCatalogItem>> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(Error::Validation(format!(
+            "题库文件为空：{}",
+            path.display()
+        )));
+    }
+    let records: Vec<serde_json::Value> = if trimmed.starts_with('[') {
+        serde_json::from_str::<Vec<serde_json::Value>>(trimmed).map_err(|error| {
+            Error::Validation(format!("题库 JSON 解析失败 ({}): {error}", path.display()))
+        })?
+    } else if trimmed.starts_with('{') {
+        let lines: Vec<&str> = trimmed
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if lines.len() == 1 {
+            let parsed: serde_json::Value = serde_json::from_str(lines[0]).map_err(|error| {
+                Error::Validation(format!("题库 JSON 解析失败 ({}): {error}", path.display()))
+            })?;
+            if let Some(arr) = parsed.as_array() {
+                arr.clone()
+            } else if let Some(arr) = parsed.get("instances").and_then(|v| v.as_array()) {
+                arr.clone()
+            } else {
+                vec![parsed]
+            }
+        } else {
+            let mut out = Vec::with_capacity(lines.len());
+            for (idx, line) in lines.iter().enumerate() {
+                let parsed: serde_json::Value = serde_json::from_str(line).map_err(|error| {
+                    Error::Validation(format!(
+                        "题库 JSONL 第 {} 行解析失败 ({}): {error}",
+                        idx + 1,
+                        path.display()
+                    ))
+                })?;
+                out.push(parsed);
+            }
+            out
+        }
+    } else {
+        return Err(Error::Validation(format!(
+            "题库文件格式无效，期望 JSON 数组、JSON 对象或 JSONL：{}",
+            path.display()
+        )));
+    };
+
+    let mut seen = std::collections::HashSet::new();
+    let mut items = Vec::with_capacity(records.len());
+    for (idx, entry) in records.iter().enumerate() {
+        let Some(obj) = entry.as_object() else {
+            return Err(Error::Validation(format!(
+                "题库第 {} 条记录不是对象：{}",
+                idx + 1,
+                path.display()
+            )));
+        };
+        let id = obj
+            .get("instance_id")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                Error::Validation(format!(
+                    "题库第 {} 条记录缺少 instance_id",
+                    idx + 1
+                ))
+            })?
+            .to_string();
+        if !seen.insert(id.clone()) {
+            return Err(Error::Validation(format!("题库存在重复 instance_id：{id}")));
+        }
+        let repo = obj
+            .get("repo")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let base_commit = obj
+            .get("base_commit")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        let problem_statement = obj
+            .get("problem_statement")
+            .and_then(|v| v.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let title = match &repo {
+            Some(r) => format!("{r} · {id}"),
+            None => id.clone(),
+        };
+        items.push(BenchmarkDatasetCatalogItem {
+            id,
+            title,
+            repo,
+            base_commit,
+            problem_statement,
+        });
+    }
     Ok(items)
 }
 
@@ -2744,6 +2978,11 @@ mod tests {
             &host,
             BenchmarkRunStartReq {
                 tasks: vec!["csv-sum".to_string()],
+                suite: None,
+                dataset_path: None,
+                swebench_dataset: None,
+                swebench_python: None,
+                no_grade: None,
                 preset: Some("DSH 默认".to_string()),
                 source_home: None,
                 timeout_ms: None,
@@ -2772,5 +3011,39 @@ mod tests {
         assert_eq!(launched[0].plugins, Some(vec![]));
         assert_eq!(launched[1].plugins, Some(vec![]));
         assert!(launched[1].rerun);
+    }
+
+    #[test]
+    fn benchmark_dataset_catalog_parses_jsonl_and_array() {
+        let dir = std::env::temp_dir().join(format!("dsh-dataset-catalog-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let jsonl = dir.join("sample.jsonl");
+        std::fs::write(
+            &jsonl,
+            concat!(
+                r#"{"instance_id":"astropy__astropy-12907","repo":"astropy/astropy","base_commit":"abcdef123456","problem_statement":"fix bug 1"}"#,
+                "\n",
+                r#"{"instance_id":"django__django-11099","repo":"django/django","base_commit":"123456abcdef","problem_statement":"fix bug 2"}"#,
+                "\n"
+            ),
+        )
+        .expect("write jsonl");
+
+        let parsed = parse_swebench_catalog(
+            &std::fs::read_to_string(&jsonl).expect("read jsonl"),
+            &jsonl,
+        )
+        .expect("parse jsonl");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].id, "astropy__astropy-12907");
+        assert_eq!(parsed[0].title, "astropy/astropy · astropy__astropy-12907");
+        assert_eq!(parsed[1].repo.as_deref(), Some("django/django"));
+
+        let arr = r#"[{"instance_id":"sympy__sympy-1","repo":"sympy/sympy","base_commit":"deadbeef","problem_statement":"desc"}]"#;
+        let parsed_arr = parse_swebench_catalog(arr, &jsonl).expect("parse array");
+        assert_eq!(parsed_arr.len(), 1);
+        assert_eq!(parsed_arr[0].id, "sympy__sympy-1");
+
+        std::fs::remove_dir_all(dir).ok();
     }
 }
