@@ -328,11 +328,11 @@ pub fn benchmark_run_start(
     let dataset_path = trim_optional(request.dataset_path);
     if is_swebench {
         let Some(ref path_str) = dataset_path else {
-            return Err(Error::Validation("SWE-Bench 需要指定题库文件路径".to_string()));
+            return Err(Error::Validation("SWE-bench 需要指定题库文件路径".to_string()));
         };
         if !Path::new(path_str).is_file() {
             return Err(Error::Validation(format!(
-                "找不到 SWE-Bench 题库文件：{path_str}"
+                "找不到 SWE-bench 题库文件：{path_str}"
             )));
         }
     }
@@ -764,23 +764,30 @@ pub fn benchmark_dataset_catalog(
                         items: Vec::new(),
                     });
                 };
-                let default_path = root
+                let builtin_path = root
+                    .join("bench")
+                    .join("datasets")
+                    .join("swebench-lite-first4.jsonl");
+                let legacy_path = root
                     .join("target")
                     .join("experiments")
                     .join("data")
                     .join("swebench-lite-first4.jsonl");
-                if !default_path.is_file() {
+                if builtin_path.is_file() {
+                    builtin_path
+                } else if legacy_path.is_file() {
+                    legacy_path
+                } else {
                     return Ok(BenchmarkDatasetCatalogRes {
                         suite,
                         data_path: None,
                         items: Vec::new(),
                     });
                 }
-                default_path
             };
             if !resolved_path.is_file() {
                 return Err(Error::Validation(format!(
-                    "找不到 SWE-Bench 题库文件：{}",
+                    "找不到 SWE-bench 题库文件：{}",
                     resolved_path.display()
                 )));
             }
@@ -1849,11 +1856,22 @@ fn swebench_venv_python_path(repo_root: &Path) -> PathBuf {
 }
 
 fn swebench_sample_dataset_path(repo_root: &Path) -> PathBuf {
-    repo_root
+    let builtin = repo_root
+        .join("bench")
+        .join("datasets")
+        .join("swebench-lite-first4.jsonl");
+    if builtin.is_file() {
+        return builtin;
+    }
+    let legacy = repo_root
         .join("target")
         .join("experiments")
         .join("data")
-        .join("swebench-lite-first4.jsonl")
+        .join("swebench-lite-first4.jsonl");
+    if legacy.is_file() {
+        return legacy;
+    }
+    builtin
 }
 
 #[cfg(windows)]
@@ -1916,7 +1934,7 @@ fn first_version_line(output: &std::process::Output) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Probe Docker or Podman availability and daemon readiness for SWE-Bench grading.
+/// Probe Docker or Podman availability and daemon readiness for SWE-bench grading.
 pub fn probe_container_runtime() -> SystemCheck {
     // 1. Prefer Docker CLI if installed on PATH.
     if let Ok(ver_out) = run_hidden_command(Path::new("docker"), &["--version"]) {
@@ -1939,7 +1957,7 @@ pub fn probe_container_runtime() -> SystemCheck {
                 },
                 version,
                 detail: Some(if info_ok {
-                    "Docker 运行中，可用于 SWE-Bench 判卷".to_string()
+                    "Docker 运行中，可用于 SWE-bench 判卷".to_string()
                 } else {
                     "已检测到 Docker，但守护进程未启动（请启动 Docker Desktop）".to_string()
                 }),
@@ -1985,7 +2003,7 @@ pub fn probe_container_runtime() -> SystemCheck {
         name: "Docker / Podman".to_string(),
         state: CheckState::Missing,
         version: None,
-        detail: Some("未检测到 Docker 或 Podman（SWE-Bench 判卷必需）".to_string()),
+        detail: Some("未检测到 Docker 或 Podman（SWE-bench 判卷必需）".to_string()),
     }
 }
 
@@ -2050,46 +2068,137 @@ fn inspect_swebench_python(python: &Path) -> (Vec<String>, Option<PathBuf>) {
 /// Patch Windows CRLF writes inside `swebench/harness/run_evaluation.py`.
 /// Returns `(patched_content, changed)`.
 fn patch_swebench_crlf_source(source: &str) -> (String, bool) {
-    let mut updated = source.to_string();
     let mut changed = false;
+    let mut out = String::with_capacity(source.len() + 64);
 
-    for (from, to) in [
-        (
-            "eval_file.write_text(eval_script)",
-            "eval_file.write_text(eval_script, newline=\"\\n\")",
-        ),
-        (
-            "patch_file.write_text(patch)",
-            "patch_file.write_text(patch, newline=\"\\n\")",
-        ),
-        (
-            "patch_file.write_text(model_patch)",
-            "patch_file.write_text(model_patch, newline=\"\\n\")",
-        ),
-        (
-            "open(eval_file, \"w\")",
-            "open(eval_file, \"w\", newline=\"\\n\")",
-        ),
-        (
-            "open(patch_file, \"w\")",
-            "open(patch_file, \"w\", newline=\"\\n\")",
-        ),
-        (
-            "open(eval_file, 'w')",
-            "open(eval_file, 'w', newline='\\n')",
-        ),
-        (
-            "open(patch_file, 'w')",
-            "open(patch_file, 'w', newline='\\n')",
-        ),
-    ] {
-        if updated.contains(from) {
-            updated = updated.replace(from, to);
-            changed = true;
+    for segment in source.split_inclusive('\n') {
+        let (line, ending) = if let Some(stripped) = segment.strip_suffix("\r\n") {
+            (stripped, "\r\n")
+        } else if let Some(stripped) = segment.strip_suffix('\n') {
+            (stripped, "\n")
+        } else {
+            (segment, "")
+        };
+
+        let mut updated_line = line.to_string();
+        if (updated_line.contains("patch_file.write_text(")
+            || updated_line.contains("eval_file.write_text("))
+            && !updated_line.contains("newline=")
+        {
+            let trimmed = updated_line.trim_end();
+            if trimmed.ends_with(')') {
+                let close_idx = trimmed.len() - 1;
+                updated_line.insert_str(close_idx, ", newline=\"\\n\"");
+                changed = true;
+            }
         }
+
+        for (from, to) in [
+            (
+                "open(eval_file, \"w\")",
+                "open(eval_file, \"w\", newline=\"\\n\")",
+            ),
+            (
+                "open(patch_file, \"w\")",
+                "open(patch_file, \"w\", newline=\"\\n\")",
+            ),
+            (
+                "open(eval_file, 'w')",
+                "open(eval_file, 'w', newline='\\n')",
+            ),
+            (
+                "open(patch_file, 'w')",
+                "open(patch_file, 'w', newline='\\n')",
+            ),
+        ] {
+            if updated_line.contains(from) {
+                updated_line = updated_line.replace(from, to);
+                changed = true;
+            }
+        }
+
+        out.push_str(&updated_line);
+        out.push_str(ending);
     }
 
-    (updated, changed)
+    (out, changed)
+}
+
+/// Patch hardcoded `docker` CLI calls inside `swebench/harness/docker_utils.py`
+/// so Podman-only setups (e.g. Podman Desktop on Windows) can stop/remove containers.
+/// Returns `(patched_content, changed)`.
+fn patch_swebench_docker_utils_source(source: &str) -> (String, bool) {
+    if source.contains("def _docker_cli(") || !source.contains("cmd = [\"docker\", ") {
+        return (source.to_string(), false);
+    }
+    let helper = concat!(
+        "def _docker_cli():\n",
+        "    import os, shutil\n",
+        "    for name in (\"docker\", \"podman\"):\n",
+        "        found = shutil.which(name)\n",
+        "        if found:\n",
+        "            return found\n",
+        "    for candidate in (\n",
+        "        os.path.join(os.environ.get(\"LOCALAPPDATA\", \"\"), \"Programs\", \"Podman\", \"podman.exe\"),\n",
+        "        r\"C:\\Program Files\\RedHat\\Podman\\podman.exe\",\n",
+        "    ):\n",
+        "        if candidate and os.path.isfile(candidate):\n",
+        "            return candidate\n",
+        "    return \"docker\"\n\n\n",
+    );
+    let mut updated = if source.contains("def cleanup_container(") {
+        source.replacen(
+            "def cleanup_container(",
+            &format!("{helper}def cleanup_container("),
+            1,
+        )
+    } else {
+        format!("{helper}{source}")
+    };
+    updated = updated.replace("cmd = [\"docker\", ", "cmd = [_docker_cli(), ");
+    (updated, true)
+}
+
+/// Guard the post-eval diagnostic `git_diff_output_after` call inside
+/// `swebench/harness/run_evaluation.py` so a stale Podman Windows named-pipe
+/// connection does not abort grading before `report.json` is written.
+/// Returns `(patched_content, changed)`.
+fn patch_swebench_eval_diff_source(source: &str) -> (String, bool) {
+    if source.contains("# dsh-podman-safe-diff") {
+        return (source.to_string(), false);
+    }
+    let needle_lf = concat!(
+        "        git_diff_output_after = (\n",
+        "            container.exec_run(\n",
+        "                \"git -c core.fileMode=false diff\", workdir=CONTAINER_WORKDIR\n",
+        "            )\n",
+        "            .output.decode(\"utf-8\")\n",
+        "            .strip()\n",
+        "        )",
+    );
+    let needle_crlf = needle_lf.replace('\n', "\r\n");
+    let replacement_lf = concat!(
+        "        # dsh-podman-safe-diff\n",
+        "        try:\n",
+        "            git_diff_output_after = (\n",
+        "                container.exec_run(\n",
+        "                    \"git -c core.fileMode=false diff\", workdir=CONTAINER_WORKDIR\n",
+        "                )\n",
+        "                .output.decode(\"utf-8\")\n",
+        "                .strip()\n",
+        "            )\n",
+        "        except Exception as _diff_err:\n",
+        "            logger.warning(f\"Skipping git diff after eval due to container error: {_diff_err}\")\n",
+        "            git_diff_output_after = \"\"",
+    );
+    if source.contains(&needle_crlf) {
+        let replacement_crlf = replacement_lf.replace('\n', "\r\n");
+        return (source.replacen(&needle_crlf, &replacement_crlf, 1), true);
+    }
+    if source.contains(needle_lf) {
+        return (source.replacen(needle_lf, replacement_lf, 1), true);
+    }
+    (source.to_string(), false)
 }
 
 fn is_swebench_crlf_patched(eval_py: &Path) -> bool {
@@ -2107,6 +2216,84 @@ fn count_jsonl_lines(path: &Path) -> u32 {
         return 0;
     };
     text.lines().filter(|line| !line.trim().is_empty()).count() as u32
+}
+
+fn swebench_repo_cache_dir(repo_root: &Path) -> PathBuf {
+    repo_root
+        .join("target")
+        .join("experiments")
+        .join("_cache")
+        .join("repos")
+}
+
+fn safe_swebench_repo_name(repo: &str) -> String {
+    let mut s = repo.trim();
+    // Strip leading Windows drive prefix (e.g. "C:\") or leading slash.
+    let bytes = s.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+    {
+        s = &s[3..];
+    }
+    s = s.trim_start_matches(['/', '\\']);
+
+    let mut out = String::with_capacity(s.len());
+    let mut last_was_sep = false;
+    for ch in s.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' || ch == '-' {
+            out.push(ch);
+            last_was_sep = false;
+        } else if !last_was_sep {
+            out.push_str("__");
+            last_was_sep = true;
+        }
+    }
+    while out.ends_with("__") {
+        out.truncate(out.len() - 2);
+    }
+    if out.is_empty() {
+        "repo".to_string()
+    } else {
+        out
+    }
+}
+
+fn required_swebench_repos(repo_root: &Path) -> Vec<String> {
+    let sample_path = swebench_sample_dataset_path(repo_root);
+    let Ok(text) = std::fs::read_to_string(&sample_path) else {
+        return Vec::new();
+    };
+    let Ok(items) = parse_swebench_catalog(&text, &sample_path) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut repos = Vec::new();
+    for item in items {
+        if let Some(repo) = item.repo {
+            if seen.insert(repo.clone()) {
+                repos.push(repo);
+            }
+        }
+    }
+    repos
+}
+
+fn run_hidden_git_clone_mirror(repo: &str, tmp_dest: &Path) -> std::io::Result<std::process::Output> {
+    let url = format!("https://github.com/{repo}.git");
+    let mut command = std::process::Command::new("git");
+    command
+        .args(["clone", "--mirror", "--", &url])
+        .arg(tmp_dest)
+        .env("GIT_TERMINAL_PROMPT", "0");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command.output()
 }
 
 pub fn swebench_diagnostics(
@@ -2140,8 +2327,22 @@ pub fn swebench_diagnostics(
     } else {
         0
     };
-    let ready =
-        container.state == CheckState::Ok && venv_exists && packages_ready && sample_exists;
+    let repo_cache_dir = swebench_repo_cache_dir(&repo_root);
+    let required_repos = required_swebench_repos(&repo_root);
+    let mut cached_repos = Vec::new();
+    let mut missing_repos = Vec::new();
+    for repo in &required_repos {
+        let mirror = repo_cache_dir.join(format!("{}.git", safe_swebench_repo_name(repo)));
+        if mirror.join("HEAD").is_file() {
+            cached_repos.push(repo.clone());
+        } else {
+            missing_repos.push(repo.clone());
+        }
+    }
+    let ready = container.state == CheckState::Ok
+        && venv_exists
+        && packages_ready
+        && missing_repos.is_empty();
 
     Ok(SwebenchDiagnostics {
         container_state: container.state,
@@ -2155,6 +2356,10 @@ pub fn swebench_diagnostics(
         sample_dataset_path: sample_path.to_string_lossy().into_owned(),
         sample_dataset_exists: sample_exists,
         sample_dataset_count: sample_count,
+        repo_cache_dir: repo_cache_dir.to_string_lossy().into_owned(),
+        required_repos,
+        cached_repos,
+        missing_repos,
         ready,
     })
 }
@@ -2247,27 +2452,110 @@ pub fn swebench_quick_setup(
         }
     }
 
-    // Step 3: Patch CRLF writes on Windows (idempotent).
-    if ok && cfg!(windows) {
+    // Step 3: Patch CRLF writes on Windows and hardcoded docker CLI calls in docker_utils.py (idempotent).
+    if ok {
         let (_, eval_py) = inspect_swebench_python(&venv_python);
         if let Some(path) = eval_py {
             if let Ok(source) = std::fs::read_to_string(&path) {
-                let (patched, changed) = patch_swebench_crlf_source(&source);
+                let (mut patched, mut changed) = if cfg!(windows) {
+                    patch_swebench_crlf_source(&source)
+                } else {
+                    (source, false)
+                };
+                let (diff_patched, diff_changed) = patch_swebench_eval_diff_source(&patched);
+                if diff_changed {
+                    patched = diff_patched;
+                    changed = true;
+                }
                 if changed {
                     if let Err(error) = std::fs::write(&path, patched) {
-                        logs.push_str(&format!("\n[CRLF patch failed]: {error}\n"));
+                        logs.push_str(&format!("\n[run_evaluation patch failed]: {error}\n"));
                     } else {
-                        logs.push_str(&format!("\n[CRLF patched]: {}\n", path.display()));
+                        logs.push_str(&format!("\n[run_evaluation patched]: {}\n", path.display()));
                     }
                 } else {
-                    logs.push_str("\n[CRLF]: 无需重复修补\n");
+                    logs.push_str("\n[run_evaluation]: 无需重复修补\n");
+                }
+            }
+            if let Some(harness_dir) = path.parent() {
+                let docker_utils = harness_dir.join("docker_utils.py");
+                if docker_utils.is_file() {
+                    if let Ok(source) = std::fs::read_to_string(&docker_utils) {
+                        let (patched, changed) = patch_swebench_docker_utils_source(&source);
+                        if changed {
+                            if let Err(error) = std::fs::write(&docker_utils, patched) {
+                                logs.push_str(&format!("\n[docker_utils patch failed]: {error}\n"));
+                            } else {
+                                logs.push_str(&format!(
+                                    "\n[docker_utils patched]: {}\n",
+                                    docker_utils.display()
+                                ));
+                            }
+                        } else {
+                            logs.push_str("\n[docker_utils]: 无需重复修补\n");
+                        }
+                    }
                 }
             }
         }
     }
 
-    // Step 4: Export default first4 sample JSONL if requested and missing.
-    if ok && request.export_sample.unwrap_or(true) && !sample_path.is_file() {
+    // Step 4: Pre-clone built-in SWE-bench repository mirrors into cache.
+    if ok {
+        let cache_dir = swebench_repo_cache_dir(&repo_root);
+        let required_repos = required_swebench_repos(&repo_root);
+        let missing_repos: Vec<String> = required_repos
+            .into_iter()
+            .filter(|repo| {
+                let mirror = cache_dir.join(format!("{}.git", safe_swebench_repo_name(repo)));
+                !mirror.join("HEAD").is_file()
+            })
+            .collect();
+        if !missing_repos.is_empty() {
+            let _ = std::fs::create_dir_all(&cache_dir);
+            for repo in missing_repos {
+                let mirror = cache_dir.join(format!("{}.git", safe_swebench_repo_name(&repo)));
+                let tmp = cache_dir.join(format!(
+                    "{}.git.tmp-{}",
+                    safe_swebench_repo_name(&repo),
+                    std::process::id()
+                ));
+                let _ = std::fs::remove_dir_all(&tmp);
+                match run_hidden_git_clone_mirror(&repo, &tmp) {
+                    Ok(out) => {
+                        append_output(&mut logs, &format!("git clone --mirror {repo}"), &out);
+                        if out.status.success() {
+                            let _ = std::fs::remove_dir_all(&mirror);
+                            if let Err(error) = std::fs::rename(&tmp, &mirror) {
+                                let _ = std::fs::remove_dir_all(&tmp);
+                                ok = false;
+                                logs.push_str(&format!("\n[rename failed]: {error}\n"));
+                                fail_summary = Some(format!("移动仓库镜像缓存失败（{repo}）：{error}"));
+                                break;
+                            }
+                        } else {
+                            let _ = std::fs::remove_dir_all(&tmp);
+                            ok = false;
+                            fail_summary = Some(format!(
+                                "拉取 Git 镜像缓存失败（{repo}），如需代理请配置 git http.proxy 后重试"
+                            ));
+                            break;
+                        }
+                    }
+                    Err(error) => {
+                        let _ = std::fs::remove_dir_all(&tmp);
+                        ok = false;
+                        logs.push_str(&format!("\n[git clone failed]: {error}\n"));
+                        fail_summary = Some(format!("无法启动 git 拉取 {repo}：{error}"));
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // Step 5: Export default first4 sample JSONL only if explicitly requested and missing.
+    if ok && request.export_sample == Some(true) && !sample_path.is_file() {
         if let Some(parent) = sample_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
@@ -2295,11 +2583,16 @@ pub fn swebench_quick_setup(
     let summary = if let Some(msg) = fail_summary {
         msg
     } else if diagnostics.ready {
-        "SWE-Bench 环境与默认样本题库已全部就绪".to_string()
+        "Docker / Podman、Python swebench 环境与 Git 镜像缓存已全部就绪".to_string()
+    } else if !diagnostics.missing_repos.is_empty() {
+        format!(
+            "Python 环境已准备，但仍缺少 Git 镜像缓存：{}",
+            diagnostics.missing_repos.join(", ")
+        )
     } else if diagnostics.container_state != CheckState::Ok {
-        "Python 环境与题库已准备，但 Docker / Podman 尚未就绪".to_string()
+        "Python 环境与 Git 镜像缓存已准备，但 Docker / Podman 尚未就绪".to_string()
     } else {
-        "SWE-Bench 快速准备已执行完成，请查看诊断状态".to_string()
+        "SWE-bench 快速准备已执行完成，请查看诊断状态".to_string()
     };
 
     Ok(SwebenchQuickSetupRes {
@@ -3525,14 +3818,70 @@ mod tests {
 
     #[test]
     fn patch_swebench_crlf_source_is_idempotent() {
-        let sample = "eval_file.write_text(eval_script)\npatch_file.write_text(model_patch)\n";
+        let sample = concat!(
+            "            patch_file.write_text(pred[\"model_patch\"] or \"\")\r\n",
+            "        eval_file.write_text(_inject_asset_restore(test_spec.eval_script, restore_cmds))\n",
+        );
         let (patched, changed) = patch_swebench_crlf_source(sample);
         assert!(changed);
-        assert!(patched.contains("eval_file.write_text(eval_script, newline=\"\\n\")"));
-        assert!(patched.contains("patch_file.write_text(model_patch, newline=\"\\n\")"));
+        assert!(patched.contains(
+            "patch_file.write_text(pred[\"model_patch\"] or \"\", newline=\"\\n\")\r\n"
+        ));
+        assert!(patched.contains(
+            "eval_file.write_text(_inject_asset_restore(test_spec.eval_script, restore_cmds), newline=\"\\n\")\n"
+        ));
 
         let (second, changed_again) = patch_swebench_crlf_source(&patched);
         assert!(!changed_again);
         assert_eq!(second, patched);
+    }
+
+    #[test]
+    fn patch_swebench_docker_utils_source_is_idempotent() {
+        let sample = concat!(
+            "def cleanup_container(client, container, logger):\n",
+            "    cmd = [\"docker\", \"stop\", \"--time=15\", container.id]\n",
+            "    cmd = [\"docker\", \"kill\", container.id]\n",
+            "    cmd = [\"docker\", \"rm\", \"--force\", container.id]\n",
+        );
+        let (patched, changed) = patch_swebench_docker_utils_source(sample);
+        assert!(changed);
+        assert!(patched.contains("def _docker_cli():"));
+        assert!(patched.contains("cmd = [_docker_cli(), \"stop\""));
+        assert!(patched.contains("cmd = [_docker_cli(), \"kill\""));
+        assert!(patched.contains("cmd = [_docker_cli(), \"rm\""));
+        assert!(!patched.contains("cmd = [\"docker\", "));
+
+        let (second, changed_again) = patch_swebench_docker_utils_source(&patched);
+        assert!(!changed_again);
+        assert_eq!(second, patched);
+    }
+
+    #[test]
+    fn patch_swebench_eval_diff_source_is_idempotent() {
+        let sample = concat!(
+            "        git_diff_output_after = (\n",
+            "            container.exec_run(\n",
+            "                \"git -c core.fileMode=false diff\", workdir=CONTAINER_WORKDIR\n",
+            "            )\n",
+            "            .output.decode(\"utf-8\")\n",
+            "            .strip()\n",
+            "        )\n",
+        );
+        let (patched, changed) = patch_swebench_eval_diff_source(sample);
+        assert!(changed);
+        assert!(patched.contains("# dsh-podman-safe-diff"));
+        assert!(patched.contains("except Exception as _diff_err:"));
+
+        let (second, changed_again) = patch_swebench_eval_diff_source(&patched);
+        assert!(!changed_again);
+        assert_eq!(second, patched);
+    }
+
+    #[test]
+    fn safe_swebench_repo_name_matches_ts_slug() {
+        assert_eq!(safe_swebench_repo_name("astropy/astropy"), "astropy__astropy");
+        assert_eq!(safe_swebench_repo_name("/django/django/"), "django__django");
+        assert_eq!(safe_swebench_repo_name("C:\\repos\\foo"), "repos__foo");
     }
 }

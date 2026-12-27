@@ -26,8 +26,6 @@ interface DatasetsPageProps {
   onStartBatch: (payload: DatasetBatchStartPayload) => Promise<void>;
 }
 
-type DatasetTab = "swebench" | "terminal-bench";
-
 const AGENT_LABELS: Record<string, string> = {
   standard: "标准模式",
   ptc: "PTC 模式",
@@ -60,7 +58,6 @@ export function DatasetsPage({
   onStartBatch,
 }: DatasetsPageProps) {
   const enabled = platform.capabilities.benchmark;
-  const [tab, setTab] = useState<DatasetTab>("swebench");
 
   const [dataPath, setDataPath] = useState("");
   const [resolvedPath, setResolvedPath] = useState<string | null>(null);
@@ -123,11 +120,7 @@ export function DatasetsPage({
       const list = await platform.rpc<TestPreset[]>("test_preset_list");
       setPresets(list);
       const validNames = new Set(list.map((p) => p.name));
-      setSelectedPresets((prev) => {
-        const kept = prev.filter((name) => validNames.has(name));
-        if (kept.length > 0) return kept;
-        return list.map((p) => p.name);
-      });
+      setSelectedPresets((prev) => prev.filter((name) => validNames.has(name)));
     } catch {
       // Ignore preset refresh failure here; user will see empty preset list.
     } finally {
@@ -193,11 +186,11 @@ export function DatasetsPage({
     setActionError(null);
     const effectivePath = (dataPath.trim() || resolvedPath || "").trim();
     if (!effectivePath) {
-      setActionError("请先填写并加载 SWE-Bench 题库 JSON/JSONL 文件路径。");
+      setActionError("请先填写并加载 SWE-bench 题库 JSON/JSONL 文件路径。");
       return;
     }
     if (selectedTasks.length === 0) {
-      setActionError("请至少选择一道 SWE-Bench 题目。");
+      setActionError("请至少选择一道 SWE-bench 题目。");
       return;
     }
     if (selectedPresets.length === 0) {
@@ -241,7 +234,7 @@ export function DatasetsPage({
       <div className="settings-page">
         <header className="settings-header">
           <h2>数据集评测</h2>
-          <p>在桌面端按多个预设顺序运行 SWE-Bench 与 Terminal-Bench，并在运行记录与测试报告中查看对比。</p>
+          <p>在桌面端按多个预设顺序运行 SWE-bench 与 Terminal-Bench，并在运行记录与测试报告中查看对比。</p>
         </header>
         <section className="check-card">
           <p className="check-meta">
@@ -256,33 +249,12 @@ export function DatasetsPage({
     <section className="bench-workbench datasets-page">
       <header className="bench-header">
         <div className="settings-header">
-          <h2>数据集评测</h2>
-          <p>支持多选题目与多选预设按顺序自动运行，结果统一进入「运行记录」与「测试报告」并携带套件标签。</p>
-        </div>
-        <div className="dataset-tabs" role="tablist" aria-label="数据集类型">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "swebench"}
-            className={tab === "swebench" ? "dataset-tab is-active" : "dataset-tab"}
-            onClick={() => setTab("swebench")}
-          >
-            SWE-Bench
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={tab === "terminal-bench"}
-            className={tab === "terminal-bench" ? "dataset-tab is-active" : "dataset-tab"}
-            onClick={() => setTab("terminal-bench")}
-          >
-            Terminal-Bench
-          </button>
+          <h2>SWE-bench</h2>
+          <p>内置 SWE-bench_Lite 前 4 题示例，支持多选题目与多选预设按顺序自动运行，结果统一进入「运行记录」与「测试报告」。</p>
         </div>
       </header>
 
-      {tab === "swebench" ? (
-        <div className="dataset-layout">
+      <div className="dataset-layout">
           <section className="check-card bench-card">
             <header className="check-card-header">
               <div>
@@ -521,30 +493,7 @@ export function DatasetsPage({
                   : `开始按顺序运行（${selectedPresets.length} 个预设 × ${selectedTasks.length} 道题）`}
             </button>
           </section>
-        </div>
-      ) : (
-        <section className="check-card bench-card">
-          <header className="check-card-header">
-            <div>
-              <h3>Terminal-Bench（Linux 容器内执行）</h3>
-              <p className="check-card-subtitle">当前优先打通 SWE-Bench 桌面端流程，Terminal-Bench 暂保留命令行入口。</p>
-            </div>
-            <span className="suite-tag is-terminal-bench">Terminal-Bench</span>
-          </header>
-          <p className="check-meta">
-            Terminal-Bench 的每道题目都在独立的 Linux 容器环境内执行，Agent 必须运行在容器内部（Linux 版 <code>dsh headless</code>），不能直接调用 Windows 本机的 DSH Desktop 窗口。
-          </p>
-          <p className="check-meta">
-            你现在可以通过命令行运行（已支持 <code>--docker podman</code>）：
-          </p>
-          <pre className="dataset-problem-preview">
-            {`node tools/experiments/cli.ts run --dataset terminal-bench --data <tasks-dir> --id <task-id> --docker podman`}
-          </pre>
-          <p className="check-meta">
-            后续准备好 Linux DSH 运行时后，可将 Terminal-Bench 也接入此页面的多选与顺序执行队列；「测试报告」与「运行记录」已预先支持 <strong>Terminal-Bench</strong> 标签。
-          </p>
-        </section>
-      )}
+      </div>
     </section>
   );
 }

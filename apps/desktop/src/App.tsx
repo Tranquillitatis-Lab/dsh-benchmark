@@ -104,7 +104,7 @@ const MENU_ITEMS = [
   },
   {
     id: "datasets",
-    label: "数据集评测",
+    label: "SWE-bench",
     icon: (
       <svg
         viewBox="0 0 24 24"

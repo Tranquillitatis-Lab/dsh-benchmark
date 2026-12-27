@@ -1059,7 +1059,7 @@ export function ReportsPage({ platform, active = true }: ReportsPageProps) {
                 [
                   ["all", "全部"],
                   ["builtin", "内置任务"],
-                  ["swebench", "SWE-Bench"],
+                  ["swebench", "SWE-bench"],
                   ["terminal-bench", "Terminal-Bench"],
                 ] as const
               ).map(([id, label]) => (
@@ -1138,7 +1138,7 @@ export function ReportsPage({ platform, active = true }: ReportsPageProps) {
                 [
                   ["all", "全部"],
                   ["builtin", "内置任务"],
-                  ["swebench", "SWE-Bench"],
+                  ["swebench", "SWE-bench"],
                   ["terminal-bench", "Terminal-Bench"],
                 ] as const
               ).map(([id, label]) => (

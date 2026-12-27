@@ -342,9 +342,9 @@ describe("buildMultiPairedReport & formatMultiReportMarkdown", () => {
     expect(clamped).toBeCloseTo(0.002, 8);
   });
 
-  test("tags runs and markdown reports with SWE-Bench, Terminal-Bench, and builtin suites", () => {
+  test("tags runs and markdown reports with SWE-bench, Terminal-Bench, and builtin suites", () => {
     expect(runSuiteTag(makeRun({ suite: null })).label).toBe("内置任务");
-    expect(runSuiteTag(makeRun({ suite: "swebench" })).label).toBe("SWE-Bench");
+    expect(runSuiteTag(makeRun({ suite: "swebench" })).label).toBe("SWE-bench");
     expect(runSuiteTag(makeRun({ suite: "terminal-bench" })).label).toBe("Terminal-Bench");
 
     const base: BenchmarkRunDetail = {
@@ -359,6 +359,6 @@ describe("buildMultiPairedReport & formatMultiReportMarkdown", () => {
     };
     const report = buildMultiPairedReport(base, [cand], { onlyCommon: false });
     const md = formatMultiReportMarkdown(report);
-    expect(md).toContain("[SWE-Bench]");
+    expect(md).toContain("[SWE-bench]");
   });
 });

@@ -47,7 +47,7 @@ export function runSuiteTag(run: BenchmarkRun): {
   className: string;
 } {
   if (run.suite === "swebench") {
-    return { id: "swebench", label: "SWE-Bench", className: "is-swebench" };
+    return { id: "swebench", label: "SWE-bench", className: "is-swebench" };
   }
   if (run.suite === "terminal-bench") {
     return { id: "terminal-bench", label: "Terminal-Bench", className: "is-terminal-bench" };

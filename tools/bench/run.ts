@@ -423,6 +423,7 @@ task verdict is strict, and the summary reports the pass@N fraction.
   const prepared: PreparedTask[] = suite === "swebench"
     ? swebenchInstances.map((instance) => {
         const workspaceDir = path.join(sweepDir, "workspaces", instance.id);
+        emit("prepare_workspace", { taskId: instance.id, repo: instance.repo });
         const mirrorDir = ensureMirror(instance.repo, repoCacheDir, repoBaseUrl);
         prepareGitWorkspace(mirrorDir, instance.baseCommit, workspaceDir);
         return {

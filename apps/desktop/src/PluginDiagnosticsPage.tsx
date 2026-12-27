@@ -11,13 +11,16 @@ import type {
   SystemStatus,
 } from "@app/shared";
 
-const MANUAL_SETUP_COMMANDS = `# 1) 创建 Python 3.12 虚拟环境并安装 swebench / datasets / docker
+const MANUAL_SETUP_COMMANDS = `# 1) 创建 Python 3.12 虚拟环境（位于仓库 target/swebench-venv）并安装依赖
 uv venv --python 3.12 target/swebench-venv
 uv pip install --python target/swebench-venv/Scripts/python.exe swebench datasets docker
 
-# 2) 导出 SWE-bench_Lite 前 4 题（桌面端会自动探测此默认路径）
-New-Item -ItemType Directory -Force target/experiments/data | Out-Null
-target/swebench-venv/Scripts/python.exe -c "import json; from datasets import load_dataset; ds=load_dataset('SWE-bench/SWE-bench_Lite', split='test'); f=open('target/experiments/data/swebench-lite-first4.jsonl','w',encoding='utf-8'); [f.write(json.dumps(dict(ds[i]),ensure_ascii=False)+'\\n') for i in range(4)]; f.close()"`;
+# 2) 修补 Windows 下 swebench 写 eval.sh / patch.diff 的 CRLF 问题
+target/swebench-venv/Scripts/python.exe -c "import pathlib, swebench.harness.run_evaluation as m; p=pathlib.Path(m.__file__); nl='newline='+chr(39)+chr(92)+'n'+chr(39); ls=p.read_text(encoding='utf-8').splitlines(True); out=[(l.rstrip('\\r\\n')[:-1]+', '+nl+')'+l[len(l.rstrip('\\r\\n')):]) if ('patch_file.write_text(' in l or 'eval_file.write_text(' in l) and 'newline=' not in l and l.rstrip().endswith(')') else l for l in ls]; p.write_text(''.join(out), encoding='utf-8'); print('patched:', p)"
+
+# 3) 预拉内置题库 Git 镜像缓存（避免运行时临时下载）
+New-Item -ItemType Directory -Force target/experiments/_cache/repos | Out-Null
+git clone --mirror -- https://github.com/psf/requests.git target/experiments/_cache/repos/psf__requests.git`;
 
 interface PluginInstallOutcome {
   ok: boolean;
@@ -166,7 +169,7 @@ export function PluginDiagnosticsPage({ platform }: PluginDiagnosticsPageProps) 
     setSweSetupResult(null);
     try {
       const res = await platform.rpc<SwebenchQuickSetupRes>("swebench_quick_setup", {
-        exportSample: true,
+        exportSample: false,
       });
       setSweDiag(res.diagnostics);
       setSweSetupResult({
@@ -359,12 +362,12 @@ export function PluginDiagnosticsPage({ platform }: PluginDiagnosticsPageProps) 
         ) : null}
       </section>
 
-      <section className="check-card diag-card" aria-label="SWE-Bench 快速准备">
+      <section className="check-card diag-card" aria-label="SWE-bench 环境准备">
         <header className="check-card-header">
           <div>
-            <h3>SWE-Bench 快速准备</h3>
+            <h3>SWE-bench 环境准备</h3>
             <p className="check-card-subtitle">
-              检测 Docker / Podman 容器环境、Python swebench 虚拟环境及默认样本题库，支持一键初始化
+              检测 Docker / Podman 容器环境与 Python swebench 虚拟环境（内置 4 道 SWE-bench_Lite 示例题，无需额外导出）
             </p>
           </div>
           <div className="bench-inline-actions">
@@ -415,23 +418,31 @@ export function PluginDiagnosticsPage({ platform }: PluginDiagnosticsPageProps) 
                       ? `缺少：${sweDiag.missingPackages.join(", ")}`
                       : "未创建 venv"}
                 </strong>
-                <span className="check-meta">
+                <span className="check-meta" title={sweDiag.venvPython}>
                   {sweDiag.crlfPatched === true
-                    ? "CRLF 修补已就绪"
+                    ? `CRLF 已修补 · ${sweDiag.venvPython}`
                     : sweDiag.crlfPatched === false
-                      ? "待修补 Windows CRLF"
-                      : "target/swebench-venv"}
+                      ? `待修补 Windows CRLF · ${sweDiag.venvPython}`
+                      : sweDiag.venvPython}
                 </span>
               </div>
 
-              <div className={`preflight-item is-${sweDiag.sampleDatasetExists ? "ok" : "missing"}`}>
-                <span className="preflight-label">默认样本题库</span>
+              <div
+                className={`preflight-item is-${
+                  sweDiag.missingRepos.length === 0 ? "ok" : "missing"
+                }`}
+              >
+                <span className="preflight-label">题库 Git 镜像缓存</span>
                 <strong className="preflight-value">
-                  {sweDiag.sampleDatasetExists
-                    ? `已就绪（${sweDiag.sampleDatasetCount} 题）`
-                    : "未导出"}
+                  {sweDiag.missingRepos.length === 0
+                    ? `已缓存（${sweDiag.cachedRepos.length}/${sweDiag.requiredRepos.length}）`
+                    : `待拉取：${sweDiag.missingRepos.join(", ")}`}
                 </strong>
-                <span className="check-meta">swebench-lite-first4.jsonl</span>
+                <span className="check-meta" title={sweDiag.repoCacheDir}>
+                  {sweDiag.missingRepos.length === 0
+                    ? sweDiag.cachedRepos.join(", ") || "内置题库无需额外仓库"
+                    : "预拉后运行 SWE-bench 无需临时克隆"}
+                </span>
               </div>
             </div>
 
@@ -442,7 +453,7 @@ export function PluginDiagnosticsPage({ platform }: PluginDiagnosticsPageProps) 
                 onClick={() => void runSwebenchQuickSetup()}
                 disabled={runningSweSetup}
               >
-                {runningSweSetup ? "正在准备环境…" : "一键准备 SWE-Bench 环境"}
+                {runningSweSetup ? "正在准备环境与拉取仓库…" : "一键准备 SWE-bench 环境"}
               </button>
               <button
                 type="button"
@@ -471,7 +482,7 @@ export function PluginDiagnosticsPage({ platform }: PluginDiagnosticsPageProps) 
             </details>
           </>
         ) : loadingSwe ? (
-          <p className="check-meta">正在检测 SWE-Bench 环境…</p>
+          <p className="check-meta">正在检测 SWE-bench 环境…</p>
         ) : null}
       </section>
 

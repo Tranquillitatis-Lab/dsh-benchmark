@@ -442,6 +442,10 @@ pub struct SwebenchDiagnostics {
     pub sample_dataset_path: String,
     pub sample_dataset_exists: bool,
     pub sample_dataset_count: u32,
+    pub repo_cache_dir: String,
+    pub required_repos: Vec<String>,
+    pub cached_repos: Vec<String>,
+    pub missing_repos: Vec<String>,
     pub ready: bool,
 }
 

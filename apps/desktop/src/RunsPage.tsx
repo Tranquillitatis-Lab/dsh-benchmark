@@ -182,6 +182,11 @@ function deriveLiveTasks(
       const ts = parseTimestampMs(ev.at);
 
       switch (ev.kind) {
+        case "prepare_workspace":
+          if (ts !== null && startedAtMs === null) startedAtMs = ts;
+          status = "running";
+          phase = "准备仓库中…";
+          break;
         case "task_start":
           if (ts !== null && startedAtMs === null) startedAtMs = ts;
           status = "running";

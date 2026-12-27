@@ -4390,9 +4390,19 @@ button {
 .dataset-item-row,
 .dataset-preset-item {
   display: flex;
-  align-items: flex-start;
+  flex-direction: row;
+  align-items: center;
   gap: 10px;
   cursor: pointer;
+}
+
+.dataset-item-row input[type="checkbox"],
+.dataset-preset-item input[type="checkbox"],
+.dataset-checkbox-inline input[type="checkbox"] {
+  flex: none;
+  width: auto;
+  height: auto;
+  margin: 0;
 }
 
 .dataset-item-body {
